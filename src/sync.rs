@@ -15,6 +15,7 @@ use crate::media::{self, RecordedTime};
 pub enum Phase {
     Scanning,
     Preparing,
+    Hashing,
     Checking,
     Uploading,
 }
@@ -24,7 +25,8 @@ impl Phase {
         match self {
             Self::Scanning => "Scanning camera…",
             Self::Preparing => "Preparing upload copy…",
-            Self::Checking => "Checking for duplicates…",
+            Self::Hashing => "Hashing file for duplicate check…",
+            Self::Checking => "Checking duplicates in Immich…",
             Self::Uploading => "Uploading…",
         }
     }
@@ -213,6 +215,9 @@ async fn process_file(
         return FileOutcome::Cancelled;
     }
 
+    progress.phase = Phase::Hashing;
+    let _ = progress_tx.send(progress.clone());
+
     let checksum = match sha1_file_base64(&prepared.path).await {
         Ok(checksum) => checksum,
         Err(error) => {
@@ -233,6 +238,11 @@ async fn process_file(
     progress.phase = Phase::Checking;
     let _ = progress_tx.send(progress.clone());
 
+    tracing::debug!(
+        file = %file.relative_path,
+        checksum = %checksum,
+        "checking upload checksum with Immich"
+    );
     let check = immich::check_checksum(session, &checksum, &file.relative_path).await;
     match check {
         Err(error) => {
@@ -245,6 +255,7 @@ async fn process_file(
             return FileOutcome::Failed(error.message);
         }
         Ok(CheckResult::Duplicate) => {
+            tracing::debug!(file = %file.relative_path, "Immich reports duplicate; skipping upload");
             if prepared.staged {
                 cleanup(&prepared.path).await;
             }
@@ -262,7 +273,9 @@ async fn process_file(
             }
             return FileOutcome::Failed(format!("Rejected: {reason}"));
         }
-        Ok(CheckResult::Accept) => {}
+        Ok(CheckResult::Accept) => {
+            tracing::debug!(file = %file.relative_path, "Immich accepted file for upload");
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {

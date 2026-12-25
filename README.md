@@ -10,6 +10,8 @@ A small COSMIC desktop app for backing up a mini camera SD card into Immich.
 - Before upload, updates JPEG/PNG/WebP/TIFF/HEIF/JXL EXIF dates and AVI `ICRD` dates from each file's recording time (file modified time) on a temporary staging copy. Originals on the camera are never modified.
 - Checks uploads against Immich by SHA1 checksum to skip duplicates, uploads via the Immich asset API, and shows progress with cancellation.
 - When the camera storage is **more than half full**, files confirmed in Immich (uploaded or already present as duplicates) are deleted from the camera after confirmation. Cleanup is re-checked per file and stops once usage is at or below 50%. This can be toggled off in the UI.
+- After a sync completes, an **Eject camera** button safely unmounts the device (and powers it off when supported via `udisksctl`). An optional **Eject camera automatically after syncing** checkbox ejects automatically after a successful sync.
+- The sync option checkboxes (date updates, cleanup, auto-eject) are remembered between launches in the config file.
 
 Only the server URL is saved in `~/.config/mini-cam-immich/config.json`. After a successful sign-in, the credentials (server URL, email, auth mode, and password/API key) are saved in the system keyring (Secret Service), and the app signs in automatically on the next launch. Signing out deletes the saved credentials.
 

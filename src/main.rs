@@ -1,5 +1,6 @@
 mod camera;
 mod config;
+mod eject;
 mod immich;
 mod media;
 mod sync;
@@ -17,6 +18,8 @@ use cosmic::{executor, widget, Application, ApplicationExt, Element};
 use immich::{AuthMode, Session};
 use sync::{SyncProgress, SyncSummary};
 
+static CAMERA_SCANNING_PAUSED: AtomicBool = AtomicBool::new(false);
+
 // The real sync state lives in `SyncState` below.
 #[derive(Clone, Debug)]
 enum SyncState {
@@ -27,6 +30,15 @@ enum SyncState {
         cancelling: bool,
     },
     Finished(SyncSummary),
+}
+
+#[derive(Clone, Debug, Default)]
+enum EjectState {
+    #[default]
+    Idle,
+    Ejecting,
+    Done,
+    Failed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -50,10 +62,13 @@ pub enum Message {
     RefreshCamera,
     ToggleUpdateDates(bool),
     ToggleWipeWhenFull(bool),
+    ToggleAutoEject(bool),
     StartSync,
     SyncProgress(SyncProgress),
     CancelSync,
     SyncFinished(SyncSummary),
+    EjectDevice,
+    EjectFinished(Result<(), String>),
 }
 
 pub struct App {
@@ -74,7 +89,9 @@ pub struct App {
     camera: Option<camera::CameraInfo>,
     update_dates: bool,
     wipe_when_full: bool,
+    auto_eject: bool,
     sync_state: SyncState,
+    eject_state: EjectState,
 }
 
 fn auth_model() -> segmented_button::SingleSelectModel {
@@ -182,6 +199,15 @@ fn open_in_browser(url: &str) -> Result<(), String> {
 }
 
 impl App {
+    fn save_config(&self) {
+        config::save(&config::Config {
+            server_url: self.server_url.clone(),
+            update_dates: self.update_dates,
+            wipe_when_full: self.wipe_when_full,
+            auto_eject: self.auto_eject,
+        });
+    }
+
     fn update_title(&mut self) -> Task<Message> {
         let title = "Mini Cam → Immich";
         self.set_header_title(title.to_string());
@@ -443,10 +469,16 @@ impl App {
         let spacing = cosmic::theme::spacing();
         let running = matches!(self.sync_state, SyncState::Running { .. });
 
+        let ejected = matches!(self.eject_state, EjectState::Done);
         let (title, subtitle) = if let Some(camera) = &self.camera {
             (
                 "Mini camera connected".to_string(),
                 camera.root.display().to_string(),
+            )
+        } else if ejected {
+            (
+                "Mini camera ejected".to_string(),
+                "You can safely remove it.".to_string(),
             )
         } else {
             (
@@ -507,7 +539,16 @@ impl App {
                             widget::text::caption(
                                 "Only files confirmed in Immich are deleted; cleanup stops at 50% full.",
                             ),
-                        );
+                        )
+                        .push(
+                            widget::checkbox(self.auto_eject)
+                                .label("Eject camera automatically after syncing")
+                                .on_toggle(Message::ToggleAutoEject)
+                                .width(Length::Fill),
+                        )
+                        .push(widget::text::caption(
+                            "Auto-eject only runs when syncing finishes without errors.",
+                        ));
 
                     let has_files = !camera.files.is_empty();
                     content = content.push(action_button(
@@ -523,17 +564,19 @@ impl App {
                 }
             }
             None => {
-                content = content.push(
-                    widget::text::caption(
-                        "Detection looks in /run/media and /media for a drive with PHOTO or VIDEO folders.",
-                    ),
-                );
-                content = content.push(action_button(
-                    "Check again",
-                    Some("view-refresh-symbolic"),
-                    cosmic::theme::Button::Standard,
-                    Some(Message::RefreshCamera),
-                ));
+                if !ejected {
+                    content = content.push(
+                        widget::text::caption(
+                            "Detection looks in /run/media and /media for a drive with PHOTO or VIDEO folders.",
+                        ),
+                    );
+                    content = content.push(action_button(
+                        "Check again",
+                        Some("view-refresh-symbolic"),
+                        cosmic::theme::Button::Standard,
+                        Some(Message::RefreshCamera),
+                    ));
+                }
             }
         }
 
@@ -629,7 +672,7 @@ impl App {
         view.into()
     }
 
-    fn summary_card<'a>(&self, summary: &'a SyncSummary) -> Element<'a, Message> {
+    fn summary_card<'a>(&'a self, summary: &'a SyncSummary) -> Element<'a, Message> {
         let spacing = cosmic::theme::spacing();
         let title = if summary.fatal.is_some() {
             "Sync stopped"
@@ -709,6 +752,31 @@ impl App {
                 summary.errors.len() - 6,
                 if summary.errors.len() == 7 { "" } else { "s" }
             )));
+        }
+
+        if self.camera.is_some() {
+            let ejecting = matches!(self.eject_state, EjectState::Ejecting);
+            content = content.push(action_button(
+                if ejecting {
+                    "Ejecting…"
+                } else {
+                    "Eject camera"
+                },
+                Some("media-eject-symbolic"),
+                cosmic::theme::Button::Standard,
+                (!ejecting).then_some(Message::EjectDevice),
+            ));
+        }
+
+        match &self.eject_state {
+            EjectState::Done => {
+                content = content.push(widget::text::caption("Camera ejected safely."));
+            }
+            EjectState::Failed(error) => {
+                let warning: Element<'_, Message> = widget::warning(error.as_str()).into();
+                content = content.push(warning);
+            }
+            EjectState::Idle | EjectState::Ejecting => {}
         }
 
         widget::container(content)
@@ -800,6 +868,7 @@ impl App {
             return Task::none();
         }
 
+        self.eject_state = EjectState::Idle;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = SyncProgress::new(camera.files.len());
         self.sync_state = SyncState::Running {
@@ -815,6 +884,21 @@ impl App {
             cancel,
         )
     }
+
+    fn eject_device(&mut self) -> Task<Message> {
+        if matches!(self.sync_state, SyncState::Running { .. })
+            || matches!(self.eject_state, EjectState::Ejecting)
+        {
+            return Task::none();
+        }
+        let Some(camera) = self.camera.as_ref() else {
+            return Task::none();
+        };
+        let root = camera.root.clone();
+        self.eject_state = EjectState::Ejecting;
+        CAMERA_SCANNING_PAUSED.store(true, Ordering::Relaxed);
+        eject_task(root)
+    }
 }
 
 trait PhaseProgress {
@@ -825,7 +909,8 @@ impl PhaseProgress for sync::Phase {
     fn progress(self) -> f32 {
         match self {
             sync::Phase::Scanning => 0.0,
-            sync::Phase::Preparing => 0.1,
+            sync::Phase::Preparing => 0.05,
+            sync::Phase::Hashing => 0.1,
             sync::Phase::Checking => 0.25,
             sync::Phase::Uploading => 0.5,
         }
@@ -836,6 +921,10 @@ fn camera_stream() -> impl futures::Stream<Item = Message> {
     cosmic::iced::stream::channel::<Message>(4, async |mut output| {
         let mut last: Option<Option<camera::CameraInfo>> = None;
         loop {
+            if CAMERA_SCANNING_PAUSED.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
             let snapshot = tokio::task::spawn_blocking(camera::scan_connected)
                 .await
                 .unwrap_or(None);
@@ -918,6 +1007,15 @@ fn delete_credentials_task() -> Task<Message> {
     })
 }
 
+fn eject_task(root: std::path::PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let result = tokio::task::spawn_blocking(move || eject::eject_camera(&root))
+            .await
+            .unwrap_or_else(|error| Err(format!("Could not eject the camera: {error}")));
+        Message::EjectFinished(result)
+    })
+}
+
 impl Application for App {
     type Executor = executor::Default;
     type Flags = ();
@@ -951,9 +1049,11 @@ impl Application for App {
             form_edited: false,
             session: None,
             camera: camera::scan_connected(),
-            update_dates: true,
-            wipe_when_full: true,
+            update_dates: saved.update_dates,
+            wipe_when_full: saved.wipe_when_full,
+            auto_eject: saved.auto_eject,
             sync_state: SyncState::Idle,
+            eject_state: EjectState::Idle,
         };
         let title = app.update_title();
         (app, Task::batch(vec![title, load_credentials_task()]))
@@ -1055,11 +1155,10 @@ impl Application for App {
                 self.password.clear();
                 self.api_key.clear();
                 self.server_url = session.server_url.clone();
-                config::save(&config::Config {
-                    server_url: session.server_url.clone(),
-                });
+                self.save_config();
                 self.session = Some(session);
                 self.sync_state = SyncState::Idle;
+                self.eject_state = EjectState::Idle;
                 self.camera = camera::scan_connected();
                 return save_credentials_task(credentials);
             }
@@ -1073,6 +1172,7 @@ impl Application for App {
                 }
                 self.session = None;
                 self.sync_state = SyncState::Idle;
+                self.eject_state = EjectState::Idle;
                 self.password.clear();
                 self.api_key.clear();
                 self.credential_note = None;
@@ -1081,6 +1181,9 @@ impl Application for App {
             }
             Message::CameraChanged(info) => {
                 if !matches!(self.sync_state, SyncState::Running { .. }) {
+                    if info.is_some() && matches!(self.eject_state, EjectState::Done) {
+                        self.eject_state = EjectState::Idle;
+                    }
                     self.camera = info;
                 }
             }
@@ -1092,11 +1195,19 @@ impl Application for App {
             Message::ToggleUpdateDates(value) => {
                 if !matches!(self.sync_state, SyncState::Running { .. }) {
                     self.update_dates = value;
+                    self.save_config();
                 }
             }
             Message::ToggleWipeWhenFull(value) => {
                 if !matches!(self.sync_state, SyncState::Running { .. }) {
                     self.wipe_when_full = value;
+                    self.save_config();
+                }
+            }
+            Message::ToggleAutoEject(value) => {
+                if !matches!(self.sync_state, SyncState::Running { .. }) {
+                    self.auto_eject = value;
+                    self.save_config();
                 }
             }
             Message::StartSync => return self.start_sync(),
@@ -1118,8 +1229,29 @@ impl Application for App {
                 }
             }
             Message::SyncFinished(summary) => {
+                let completed_cleanly = summary.fatal.is_none()
+                    && !summary.cancelled
+                    && summary.failed == 0
+                    && summary.remove_errors == 0;
                 self.sync_state = SyncState::Finished(summary);
                 self.camera = camera::scan_connected();
+                if completed_cleanly && self.auto_eject && self.camera.is_some() {
+                    return self.eject_device();
+                }
+            }
+            Message::EjectDevice => return self.eject_device(),
+            Message::EjectFinished(result) => {
+                CAMERA_SCANNING_PAUSED.store(false, Ordering::Relaxed);
+                match result {
+                    Ok(()) => {
+                        self.eject_state = EjectState::Done;
+                        self.camera = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not eject camera");
+                        self.eject_state = EjectState::Failed(error);
+                    }
+                }
             }
         }
         Task::none()

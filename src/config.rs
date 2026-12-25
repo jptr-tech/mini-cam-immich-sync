@@ -12,10 +12,24 @@ const KEYRING_USER: &str = "credentials";
 const KEYRING_TIMEOUT: Duration = Duration::from_millis(1500);
 static KEYRING_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     pub server_url: String,
+    pub update_dates: bool,
+    pub wipe_when_full: bool,
+    pub auto_eject: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server_url: String::new(),
+            update_dates: true,
+            wipe_when_full: true,
+            auto_eject: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,5 +246,42 @@ pub fn delete_credentials() -> Result<(), String> {
         (Some(keyring), Err(file)) => Err(format!("{keyring}; {file}")),
         (Some(keyring), Ok(())) => Err(keyring),
         (None, Err(file)) => Err(file),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_enable_sync_options_but_not_auto_eject() {
+        let config = Config::default();
+        assert!(config.update_dates);
+        assert!(config.wipe_when_full);
+        assert!(!config.auto_eject);
+    }
+
+    #[test]
+    fn old_config_defaults_new_checkbox_fields() {
+        let config: Config = serde_json::from_str(r#"{"server_url":"http://immich"}"#).unwrap();
+        assert_eq!(config.server_url, "http://immich");
+        assert!(config.update_dates);
+        assert!(config.wipe_when_full);
+        assert!(!config.auto_eject);
+    }
+
+    #[test]
+    fn config_roundtrip_keeps_checkbox_state() {
+        let config = Config {
+            server_url: "http://immich".into(),
+            update_dates: false,
+            wipe_when_full: false,
+            auto_eject: true,
+        };
+        let encoded = serde_json::to_string(&config).unwrap();
+        let decoded: Config = serde_json::from_str(&encoded).unwrap();
+        assert!(!decoded.update_dates);
+        assert!(!decoded.wipe_when_full);
+        assert!(decoded.auto_eject);
     }
 }
