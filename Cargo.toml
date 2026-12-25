@@ -8,10 +8,12 @@ description = "A small COSMIC app for syncing a mini camera SD card into Immich"
 [features]
 # X11 works on both X11 and Wayland (through XWayland) sessions and builds
 # without extra pkg-config libraries.
-default = ["x11"]
+default = ["x11", "wgpu"]
 x11 = ["libcosmic/x11"]
 # Native Wayland. On Fedora this needs `libxkbcommon-devel` at build time.
 wayland = ["libcosmic/wayland"]
+# GPU-accelerated rendering (much smoother scrolling than software tiny-skia).
+wgpu = ["libcosmic/wgpu"]
 
 [dependencies]
 base64 = "0.22"
@@ -32,6 +34,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 walkdir = "2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

@@ -1153,7 +1153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(
-                    "warn,iced_futures::subscription::tracker=error,winit_wayland::window::state=error",
+                    "warn,iced_futures::subscription::tracker=error,winit_wayland::window::state=error,wgpu_hal::gles::egl=error",
                 )
             }),
         )
