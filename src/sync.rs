@@ -8,6 +8,7 @@ use sha1::{Digest, Sha1};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::camera::{self, MediaFile};
+use crate::hash_cache;
 use crate::immich::{self, CheckResult, Session, UploadResult};
 use crate::ledger;
 use crate::media::{self, RecordedTime};
@@ -218,13 +219,62 @@ async fn cleanup_prepared(prepared: &media::PreparedUpload, extra: Option<&Path>
     }
 }
 
+async fn check_converted_duplicate(
+    session: &Session,
+    file: &MediaFile,
+    original_checksum: &str,
+    ledger: &mut ledger::ConversionLedger,
+) -> Result<bool, FileOutcome> {
+    if !is_avi_file(file) {
+        return Ok(false);
+    }
+    let Some(entry) = ledger.get(original_checksum).cloned() else {
+        return Ok(false);
+    };
+    let converted_id = format!("{}#hevc", file.relative_path);
+    tracing::debug!(
+        file = %file.relative_path,
+        checksum = %entry.uploaded_checksum,
+        "checking converted MP4 checksum with Immich"
+    );
+    match immich::check_checksum(session, &entry.uploaded_checksum, &converted_id).await {
+        Ok(CheckResult::Duplicate) => {
+            tracing::debug!(
+                file = %file.relative_path,
+                "Immich already has the converted MP4; skipping re-encode and upload"
+            );
+            Ok(true)
+        }
+        Ok(CheckResult::Accept) => {
+            ledger.remove(original_checksum);
+            Ok(false)
+        }
+        Err(error) => {
+            if error.unauthorized {
+                Err(FileOutcome::Fatal(format!(
+                    "Authentication failed: {}",
+                    error.message
+                )))
+            } else {
+                Err(FileOutcome::Failed(error.message))
+            }
+        }
+        Ok(CheckResult::Unsupported) => Err(FileOutcome::Failed("Unsupported file format".into())),
+        Ok(CheckResult::Rejected(reason)) => {
+            Err(FileOutcome::Failed(format!("Rejected: {reason}")))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_file(
     session: &Session,
     file: &MediaFile,
+    volume: &str,
     update_dates: bool,
     reencode_videos: bool,
     ledger: &mut ledger::ConversionLedger,
+    hash_cache: &mut hash_cache::HashCache,
     staging_dir: &Path,
     cancel: &Arc<AtomicBool>,
     progress_tx: &UnboundedSender<SyncProgress>,
@@ -236,6 +286,47 @@ async fn process_file(
     };
     let created_at = recorded.rfc3339();
     let modified_at = created_at.clone();
+
+    let mut prechecked_checksum: Option<String> = None;
+    if let Some(cached_checksum) = hash_cache.get(volume, file, update_dates) {
+        progress.phase = Phase::Checking;
+        progress.bytes_done = 0;
+        progress.bytes_total = 0;
+        let _ = progress_tx.send(progress.clone());
+        tracing::debug!(
+            file = %file.relative_path,
+            checksum = %cached_checksum,
+            "using cached checksum; checking with Immich"
+        );
+        match immich::check_checksum(session, &cached_checksum, &file.relative_path).await {
+            Ok(CheckResult::Duplicate) => {
+                tracing::debug!(
+                    file = %file.relative_path,
+                    "Immich reports cached checksum duplicate; skipping without reading file"
+                );
+                return FileOutcome::Duplicate;
+            }
+            Ok(CheckResult::Accept) => {
+                match check_converted_duplicate(session, file, &cached_checksum, ledger).await {
+                    Ok(true) => return FileOutcome::Duplicate,
+                    Ok(false) => prechecked_checksum = Some(cached_checksum),
+                    Err(outcome) => return outcome,
+                }
+            }
+            Ok(CheckResult::Unsupported) => {
+                return FileOutcome::Failed("Unsupported file format".into());
+            }
+            Ok(CheckResult::Rejected(reason)) => {
+                return FileOutcome::Failed(format!("Rejected: {reason}"));
+            }
+            Err(error) => {
+                if error.unauthorized {
+                    return FileOutcome::Fatal(format!("Authentication failed: {}", error.message));
+                }
+                return FileOutcome::Failed(error.message);
+            }
+        }
+    }
 
     progress.phase = Phase::Preparing;
     progress.bytes_done = 0;
@@ -309,39 +400,54 @@ async fn process_file(
         return FileOutcome::Cancelled;
     }
 
-    progress.phase = Phase::Checking;
-    let _ = progress_tx.send(progress.clone());
+    hash_cache.insert(volume, file, update_dates, original_checksum.clone());
+    if let Err(error) = hash_cache.save() {
+        tracing::warn!(%error, "could not save hash cache");
+    }
 
-    tracing::debug!(
-        file = %file.relative_path,
-        checksum = %original_checksum,
-        "checking upload checksum with Immich"
-    );
-    let check = immich::check_checksum(session, &original_checksum, &file.relative_path).await;
-    match check {
-        Err(error) => {
-            cleanup_prepared(&prepared, None).await;
-            if error.unauthorized {
-                return FileOutcome::Fatal(format!("Authentication failed: {}", error.message));
+    if prechecked_checksum.as_deref() != Some(original_checksum.as_str()) {
+        progress.phase = Phase::Checking;
+        let _ = progress_tx.send(progress.clone());
+
+        tracing::debug!(
+            file = %file.relative_path,
+            checksum = %original_checksum,
+            "checking upload checksum with Immich"
+        );
+        let check = immich::check_checksum(session, &original_checksum, &file.relative_path).await;
+        match check {
+            Err(error) => {
+                cleanup_prepared(&prepared, None).await;
+                if error.unauthorized {
+                    return FileOutcome::Fatal(format!("Authentication failed: {}", error.message));
+                }
+                return FileOutcome::Failed(error.message);
             }
-            return FileOutcome::Failed(error.message);
+            Ok(CheckResult::Duplicate) => {
+                tracing::debug!(
+                    file = %file.relative_path,
+                    "Immich reports duplicate; skipping upload"
+                );
+                cleanup_prepared(&prepared, None).await;
+                return FileOutcome::Duplicate;
+            }
+            Ok(CheckResult::Unsupported) => {
+                cleanup_prepared(&prepared, None).await;
+                return FileOutcome::Failed("Unsupported file format".into());
+            }
+            Ok(CheckResult::Rejected(reason)) => {
+                cleanup_prepared(&prepared, None).await;
+                return FileOutcome::Failed(format!("Rejected: {reason}"));
+            }
+            Ok(CheckResult::Accept) => {
+                tracing::debug!(file = %file.relative_path, "Immich accepted file for upload");
+            }
         }
-        Ok(CheckResult::Duplicate) => {
-            tracing::debug!(file = %file.relative_path, "Immich reports duplicate; skipping upload");
-            cleanup_prepared(&prepared, None).await;
-            return FileOutcome::Duplicate;
-        }
-        Ok(CheckResult::Unsupported) => {
-            cleanup_prepared(&prepared, None).await;
-            return FileOutcome::Failed("Unsupported file format".into());
-        }
-        Ok(CheckResult::Rejected(reason)) => {
-            cleanup_prepared(&prepared, None).await;
-            return FileOutcome::Failed(format!("Rejected: {reason}"));
-        }
-        Ok(CheckResult::Accept) => {
-            tracing::debug!(file = %file.relative_path, "Immich accepted file for upload");
-        }
+    } else {
+        tracing::debug!(
+            file = %file.relative_path,
+            "checksum matched prechecked cache result"
+        );
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -352,47 +458,15 @@ async fn process_file(
     let dated = prepared.dates_updated;
     let avi = is_avi_file(file);
 
-    // If this AVI was previously re-encoded and uploaded, verify the converted
-    // MP4 still exists in Immich before doing any encoding again.
-    if avi {
-        if let Some(entry) = ledger.get(&original_checksum).cloned() {
-            let converted_id = format!("{}#hevc", file.relative_path);
-            tracing::debug!(
-                file = %file.relative_path,
-                checksum = %entry.uploaded_checksum,
-                "checking converted MP4 checksum with Immich"
-            );
-            match immich::check_checksum(session, &entry.uploaded_checksum, &converted_id).await {
-                Ok(CheckResult::Duplicate) => {
-                    tracing::debug!(
-                        file = %file.relative_path,
-                        "Immich already has the converted MP4; skipping re-encode and upload"
-                    );
-                    cleanup_prepared(&prepared, None).await;
-                    return FileOutcome::Duplicate;
-                }
-                Ok(CheckResult::Accept) => {
-                    ledger.remove(&original_checksum);
-                }
-                Err(error) => {
-                    cleanup_prepared(&prepared, None).await;
-                    if error.unauthorized {
-                        return FileOutcome::Fatal(format!(
-                            "Authentication failed: {}",
-                            error.message
-                        ));
-                    }
-                    return FileOutcome::Failed(error.message);
-                }
-                Ok(CheckResult::Unsupported) => {
-                    cleanup_prepared(&prepared, None).await;
-                    return FileOutcome::Failed("Unsupported file format".into());
-                }
-                Ok(CheckResult::Rejected(reason)) => {
-                    cleanup_prepared(&prepared, None).await;
-                    return FileOutcome::Failed(format!("Rejected: {reason}"));
-                }
-            }
+    match check_converted_duplicate(session, file, &original_checksum, ledger).await {
+        Ok(true) => {
+            cleanup_prepared(&prepared, None).await;
+            return FileOutcome::Duplicate;
+        }
+        Ok(false) => {}
+        Err(outcome) => {
+            cleanup_prepared(&prepared, None).await;
+            return outcome;
         }
     }
 
@@ -549,6 +623,8 @@ pub async fn run(
     progress.storage = camera.storage;
     let _ = progress_tx.send(progress.clone());
     let mut ledger = ledger::ConversionLedger::load();
+    let mut hash_cache = hash_cache::HashCache::load();
+    let volume_key = camera.label.clone();
 
     for (index, file) in camera.files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -569,9 +645,11 @@ pub async fn run(
         let outcome = process_file(
             &session,
             file,
+            &volume_key,
             update_dates,
             reencode_videos,
             &mut ledger,
+            &mut hash_cache,
             &staging,
             &cancel,
             &progress_tx,

@@ -2,6 +2,7 @@ mod automount;
 mod camera;
 mod config;
 mod eject;
+mod hash_cache;
 mod immich;
 mod ledger;
 mod media;
