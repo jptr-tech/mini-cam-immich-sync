@@ -92,17 +92,29 @@ fn output_error(output: &Output) -> String {
     format!("command failed with {}", output.status)
 }
 
+fn command_output(program: &str, args: &[&str]) -> std::io::Result<Output> {
+    if Path::new("/.flatpak-info").exists() {
+        let mut all = Vec::with_capacity(args.len() + 2);
+        all.push("--host");
+        all.push(program);
+        all.extend_from_slice(args);
+        Command::new("flatpak-spawn").args(all).output()
+    } else {
+        Command::new(program).args(args).output()
+    }
+}
+
 fn run_command(
     program: &str,
     args: &[&str],
     fallback_program: Option<(&str, &[&str])>,
 ) -> Result<(), String> {
-    match Command::new(program).args(args).output() {
+    match command_output(program, args) {
         Ok(output) if output.status.success() => Ok(()),
         Ok(output) => Err(output_error(&output)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if let Some((fallback_program, fallback_args)) = fallback_program {
-                match Command::new(fallback_program).args(fallback_args).output() {
+                match command_output(fallback_program, fallback_args) {
                     Ok(output) if output.status.success() => Ok(()),
                     Ok(output) => Err(output_error(&output)),
                     Err(fallback_error) => Err(format!(

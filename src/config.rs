@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::immich::AuthMode;
 
-const KEYRING_SERVICE: &str = "dev.covalent.MiniCamImmich";
+const KEYRING_SERVICE: &str = "tech.jptr.MiniCamImmich";
+const LEGACY_KEYRING_SERVICE: &str = "dev.covalent.MiniCamImmich";
 const KEYRING_USER: &str = "credentials";
 const KEYRING_TIMEOUT: Duration = Duration::from_millis(1500);
 static KEYRING_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -192,7 +193,38 @@ pub fn load_credentials() -> Option<SavedCredentials> {
                 tracing::warn!(%error, "saved keyring credentials are invalid; checking local fallback");
             }
         },
-        Err(keyring::Error::NoEntry) => {}
+        Err(keyring::Error::NoEntry) => {
+            // Migrate credentials saved under the old app id.
+            match run_keyring(|| {
+                let entry = keyring::Entry::new(LEGACY_KEYRING_SERVICE, KEYRING_USER)?;
+                entry.get_password()
+            }) {
+                Ok(contents) => match serde_json::from_str::<SavedCredentials>(&contents) {
+                    Ok(credentials) => {
+                        let migrated = contents.clone();
+                        let _ = run_keyring(move || {
+                            let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)?;
+                            entry.set_password(&migrated)
+                        });
+                        let _ = run_keyring(|| {
+                            let entry = keyring::Entry::new(LEGACY_KEYRING_SERVICE, KEYRING_USER)?;
+                            match entry.delete_credential() {
+                                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        });
+                        return Some(credentials);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "saved legacy keyring credentials are invalid");
+                    }
+                },
+                Err(keyring::Error::NoEntry) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the legacy system keyring entry");
+                }
+            }
+        }
         Err(error) => {
             tracing::warn!(%error, "could not read the system keyring; checking local fallback");
         }
@@ -222,25 +254,36 @@ pub fn save_credentials(credentials: &SavedCredentials) -> Result<(), String> {
     }
 }
 
+fn delete_keyring_service(service: &'static str) -> Option<String> {
+    if KEYRING_UNAVAILABLE.load(Ordering::Relaxed) {
+        return None;
+    }
+    match run_keyring(move || {
+        let entry = keyring::Entry::new(service, KEYRING_USER)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }) {
+        Ok(()) => None,
+        Err(error) => {
+            tracing::warn!(%error, "could not delete credentials from the system keyring");
+            Some(format!(
+                "Could not delete saved credentials from the system keyring: {error}"
+            ))
+        }
+    }
+}
+
 pub fn delete_credentials() -> Result<(), String> {
-    let keyring_error = if KEYRING_UNAVAILABLE.load(Ordering::Relaxed) {
+    let errors: Vec<String> = [KEYRING_SERVICE, LEGACY_KEYRING_SERVICE]
+        .into_iter()
+        .filter_map(delete_keyring_service)
+        .collect();
+    let keyring_error = if errors.is_empty() {
         None
     } else {
-        match run_keyring(|| {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)?;
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(error) => Err(error),
-            }
-        }) {
-            Ok(()) => None,
-            Err(error) => {
-                tracing::warn!(%error, "could not delete credentials from the system keyring");
-                Some(format!(
-                    "Could not delete saved credentials from the system keyring: {error}"
-                ))
-            }
-        }
+        Some(errors.join("; "))
     };
     let file_result = remove_fallback();
     match (keyring_error, file_result) {

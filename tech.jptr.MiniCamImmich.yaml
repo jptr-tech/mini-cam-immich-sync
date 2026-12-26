@@ -1,0 +1,70 @@
+app-id: tech.jptr.MiniCamImmich
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+base: com.system76.Cosmic.BaseApp
+base-version: stable
+sdk: org.freedesktop.Sdk
+command: mini-cam-immich
+
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Camera mount and removal/cleanup access.
+  - --filesystem=/run/media
+  - --filesystem=/media
+  # COSMIC theme configuration and live theme updates.
+  - --filesystem=xdg-config/cosmic:ro
+  - --talk-name=com.system76.CosmicSettingsDaemon
+  - --talk-name=com.system76.CosmicSettingsDaemon.*
+  # Saved credentials in the host's Secret Service keyring.
+  - --talk-name=org.freedesktop.secrets
+  # Safe eject delegates to host udisksctl via flatpak-spawn.
+  - --talk-name=org.freedesktop.Flatpak
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_NET_OFFLINE: 'true'
+
+modules:
+  - name: mini-cam-immich
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked --offline --features wayland
+      - install -Dm755 target/release/mini-cam-immich /app/bin/mini-cam-immich
+      - install -Dm644 data/tech.jptr.MiniCamImmich.desktop
+        /app/share/applications/tech.jptr.MiniCamImmich.desktop
+      - install -Dm644 data/tech.jptr.MiniCamImmich.metainfo.xml
+        /app/share/metainfo/tech.jptr.MiniCamImmich.metainfo.xml
+      - install -Dm644 data/icons/hicolor/scalable/apps/tech.jptr.MiniCamImmich.svg
+        /app/share/icons/hicolor/scalable/apps/tech.jptr.MiniCamImmich.svg
+      # COSMIC theme defaults are not visible inside the sandbox from /usr.
+      - install -d /app/share/cosmic
+      - cp -a cosmic-defaults/. /app/share/cosmic/
+    sources:
+      - type: file
+        path: Cargo.toml
+      - type: file
+        path: Cargo.lock
+      - type: dir
+        path: src
+        dest: src
+      - type: dir
+        path: data
+        dest: data
+      - type: dir
+        path: build-aux/flatpak/cosmic-defaults
+        dest: cosmic-defaults
+      - type: file
+        path: build-aux/flatpak/cargo-config.toml
+        dest: .cargo
+        dest-filename: config.toml
+      - type: dir
+        path: build-aux/flatpak/vendor
+        dest: build-aux/flatpak/vendor

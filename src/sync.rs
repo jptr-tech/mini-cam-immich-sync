@@ -50,6 +50,8 @@ pub struct SyncProgress {
     pub removed: usize,
     pub freed_bytes: u64,
     pub storage: Option<camera::StorageUsage>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
 }
 
 impl SyncProgress {
@@ -67,6 +69,8 @@ impl SyncProgress {
             removed: 0,
             freed_bytes: 0,
             storage: None,
+            bytes_done: 0,
+            bytes_total: 0,
         }
     }
 
@@ -152,20 +156,36 @@ async fn cleanup(path: &Path) {
     let _ = tokio::fs::remove_file(path).await;
 }
 
-async fn sha1_file_base64(path: &Path) -> std::io::Result<String> {
+async fn sha1_file_base64_with_progress(
+    path: &Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> std::io::Result<String> {
     use tokio::io::AsyncReadExt;
 
     let mut file = tokio::fs::File::open(path).await?;
+    let total = file
+        .metadata()
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
     let mut hasher = Sha1::new();
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut done = 0u64;
+    on_progress(0, total);
     loop {
         let read = file.read(&mut buffer).await?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
+        done = done.saturating_add(read as u64);
+        on_progress(done, total);
     }
     Ok(BASE64.encode(hasher.finalize()))
+}
+
+async fn sha1_file_base64(path: &Path) -> std::io::Result<String> {
+    sha1_file_base64_with_progress(path, |_, _| {}).await
 }
 
 fn is_avi_file(file: &MediaFile) -> bool {
@@ -218,6 +238,8 @@ async fn process_file(
     let modified_at = created_at.clone();
 
     progress.phase = Phase::Preparing;
+    progress.bytes_done = 0;
+    progress.bytes_total = 0;
     let _ = progress_tx.send(progress.clone());
 
     let source = file.path.clone();
@@ -254,9 +276,27 @@ async fn process_file(
     }
 
     progress.phase = Phase::Hashing;
+    progress.bytes_total = tokio::fs::metadata(&prepared.path)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    progress.bytes_done = 0;
     let _ = progress_tx.send(progress.clone());
 
-    let original_checksum = match sha1_file_base64(&prepared.path).await {
+    let mut last_progress = std::time::Instant::now();
+    let original_checksum = match sha1_file_base64_with_progress(&prepared.path, |done, total| {
+        let now = std::time::Instant::now();
+        if done >= total
+            || now.duration_since(last_progress) >= std::time::Duration::from_millis(100)
+        {
+            last_progress = now;
+            progress.bytes_done = done;
+            progress.bytes_total = total;
+            let _ = progress_tx.send(progress.clone());
+        }
+    })
+    .await
+    {
         Ok(checksum) => checksum,
         Err(error) => {
             cleanup_prepared(&prepared, None).await;
@@ -645,6 +685,34 @@ mod tests {
     fn staging_names_are_safe() {
         assert_eq!(staging_name("PHOTO/PICT0000.jpg"), "PHOTO_PICT0000.jpg");
         assert_eq!(staging_name("VIDEO/MOVI0008.avi"), "VIDEO_MOVI0008.avi");
+    }
+
+    #[test]
+    fn hashing_reports_progress() {
+        let root =
+            std::env::temp_dir().join(format!("mini-cam-hash-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.bin");
+        let data = vec![7u8; 2 * 1024 * 1024 + 123];
+        std::fs::write(&path, &data).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut last = (0u64, 0u64);
+        let mut calls = 0;
+        let result = runtime
+            .block_on(sha1_file_base64_with_progress(&path, |done, total| {
+                calls += 1;
+                last = (done, total);
+            }))
+            .unwrap();
+        assert!(!result.is_empty());
+        assert_eq!(last.1, data.len() as u64);
+        assert_eq!(last.0, data.len() as u64);
+        assert!(calls >= 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

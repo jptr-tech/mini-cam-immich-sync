@@ -627,17 +627,27 @@ impl App {
             )
         };
 
+        let mut file_column = widget::Column::new()
+            .spacing(2)
+            .width(Length::Fill)
+            .push(widget::text::heading(progress.phase.label()))
+            .push(widget::text::caption(current));
+        if matches!(progress.phase, sync::Phase::Hashing) && progress.bytes_total > 0 {
+            let done = progress.bytes_done.min(progress.bytes_total);
+            let percent = ((done as f64 / progress.bytes_total as f64) * 100.0).round() as u8;
+            file_column = file_column.push(widget::text::caption(format!(
+                "{} of {} read ({}%)",
+                camera::format_bytes(done),
+                camera::format_bytes(progress.bytes_total),
+                percent
+            )));
+        }
+
         let mut row = widget::Row::new()
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
             .width(Length::Fill)
-            .push(
-                widget::Column::new()
-                    .spacing(2)
-                    .width(Length::Fill)
-                    .push(widget::text::heading(progress.phase.label()))
-                    .push(widget::text::caption(current)),
-            );
+            .push(file_column);
         if progress.total > 0 {
             row = row.push(
                 widget::button::standard(if cancelling {
@@ -1049,7 +1059,7 @@ impl Application for App {
     type Flags = ();
     type Message = Message;
 
-    const APP_ID: &'static str = "dev.covalent.MiniCamImmich";
+    const APP_ID: &'static str = "tech.jptr.MiniCamImmich";
 
     fn core(&self) -> &Core {
         &self.core

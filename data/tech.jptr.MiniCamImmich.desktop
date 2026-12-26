@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Mini Cam Immich
+Comment=Sync a mini camera to Immich
+Exec=mini-cam-immich
+Icon=tech.jptr.MiniCamImmich
+Terminal=false
+Type=Application
+Categories=Graphics;Photography;Utility;
+Keywords=camera;immich;photo;video;sync;
+StartupNotify=true

@@ -1,1 +1,7 @@
 /target/
+/build-dir/
+/.flatpak-builder/
+/build-aux/flatpak/vendor/
+/build-aux/flatpak/cargo-config.toml
+/build-aux/flatpak/.vendor-stamp
+build-aux/
