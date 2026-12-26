@@ -11,7 +11,8 @@ A small COSMIC desktop app for backing up a mini camera SD card into Immich.
 - Checks uploads against Immich by SHA1 checksum to skip duplicates, uploads via the Immich asset API, and shows progress with cancellation.
 - When the camera storage is **more than half full**, files confirmed in Immich (uploaded or already present as duplicates) are deleted from the camera after confirmation. Cleanup is re-checked per file and stops once usage is at or below 50%. This can be toggled off in the UI.
 - After a sync completes, an **Eject camera** button safely unmounts the device (and powers it off when supported via `udisksctl`). An optional **Eject camera automatically after syncing** checkbox ejects automatically after a successful sync.
-- The sync option checkboxes (date updates, cleanup, auto-eject) are remembered between launches in the config file.
+- An optional **Re-encode AVI videos to H.265 MP4** checkbox converts AVI videos with `ffmpeg` (Intel QuickSync `hevc_qsv` on Intel CPUs, falling back to `libx265`). Duplicate checks run before re-encoding; a small conversion ledger in `converted.json` remembers the checksum of uploaded MP4s so previously converted videos aren’t re-encoded or re-uploaded.
+- The sync option checkboxes (date updates, cleanup, auto-eject, re-encoding) are remembered between launches in the config file.
 
 Only the server URL is saved in `~/.config/mini-cam-immich/config.json`. After a successful sign-in, the credentials (server URL, email, auth mode, and password/API key) are saved in the system keyring (Secret Service), and the app signs in automatically on the next launch. Signing out deletes the saved credentials.
 
@@ -30,6 +31,8 @@ Native Wayland is optional and requires `libxkbcommon-devel` on Fedora:
 ```sh
 cargo run --features wayland
 ```
+
+Video re-encoding requires `ffmpeg` on `PATH` (or set `MINICAM_FFMPEG` to a specific binary). QuickSync uses `hevc_qsv`; the software fallback uses `libx265`, which on Fedora requires the full RPM Fusion `ffmpeg` build (the default `ffmpeg-free` build does not include `libx265`).
 
 Run tests with:
 

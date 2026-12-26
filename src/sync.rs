@@ -9,7 +9,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::camera::{self, MediaFile};
 use crate::immich::{self, CheckResult, Session, UploadResult};
+use crate::ledger;
 use crate::media::{self, RecordedTime};
+use crate::transcode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -17,6 +19,7 @@ pub enum Phase {
     Preparing,
     Hashing,
     Checking,
+    Reencoding,
     Uploading,
 }
 
@@ -27,6 +30,7 @@ impl Phase {
             Self::Preparing => "Preparing upload copy…",
             Self::Hashing => "Hashing file for duplicate check…",
             Self::Checking => "Checking duplicates in Immich…",
+            Self::Reencoding => "Re-encoding video to H.265…",
             Self::Uploading => "Uploading…",
         }
     }
@@ -42,6 +46,7 @@ pub struct SyncProgress {
     pub skipped: usize,
     pub failed: usize,
     pub dated: usize,
+    pub reencoded: usize,
     pub removed: usize,
     pub freed_bytes: u64,
     pub storage: Option<camera::StorageUsage>,
@@ -58,6 +63,7 @@ impl SyncProgress {
             skipped: 0,
             failed: 0,
             dated: 0,
+            reencoded: 0,
             removed: 0,
             freed_bytes: 0,
             storage: None,
@@ -84,6 +90,7 @@ pub struct SyncSummary {
     pub skipped: usize,
     pub failed: usize,
     pub dated: usize,
+    pub reencoded: usize,
     pub removed: usize,
     pub freed_bytes: u64,
     pub remove_errors: usize,
@@ -107,7 +114,7 @@ impl SyncSummary {
 }
 
 enum FileOutcome {
-    Uploaded { dated: bool },
+    Uploaded { dated: bool, reencoded: bool },
     Duplicate,
     Failed(String),
     Fatal(String),
@@ -161,11 +168,43 @@ async fn sha1_file_base64(path: &Path) -> std::io::Result<String> {
     Ok(BASE64.encode(hasher.finalize()))
 }
 
+fn is_avi_file(file: &MediaFile) -> bool {
+    file.path
+        .extension()
+        .map(|extension| extension.to_string_lossy().eq_ignore_ascii_case("avi"))
+        .unwrap_or(false)
+}
+
+fn mp4_filename(filename: &str) -> String {
+    let mut path = PathBuf::from(filename);
+    path.set_extension("mp4");
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{filename}.mp4"))
+}
+
+fn converted_staging_path(staging_dir: &Path, relative_path: &str) -> PathBuf {
+    let mut name = PathBuf::from(staging_name(relative_path));
+    name.set_extension("mp4");
+    staging_dir.join(name)
+}
+
+async fn cleanup_prepared(prepared: &media::PreparedUpload, extra: Option<&Path>) {
+    if prepared.staged {
+        cleanup(&prepared.path).await;
+    }
+    if let Some(path) = extra {
+        cleanup(path).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_file(
     session: &Session,
     file: &MediaFile,
     update_dates: bool,
+    reencode_videos: bool,
+    ledger: &mut ledger::ConversionLedger,
     staging_dir: &Path,
     cancel: &Arc<AtomicBool>,
     progress_tx: &UnboundedSender<SyncProgress>,
@@ -184,6 +223,7 @@ async fn process_file(
     let source = file.path.clone();
     let staging_name = staging_name(&file.relative_path);
     let staging_dir = staging_dir.to_path_buf();
+    let prepare_staging_dir = staging_dir.clone();
     let prepare_recorded = recorded.clone();
     let prepared = match tokio::task::spawn_blocking(move || {
         media::prepare_upload(
@@ -191,7 +231,7 @@ async fn process_file(
             &staging_name,
             &prepare_recorded,
             update_dates,
-            &staging_dir,
+            &prepare_staging_dir,
         )
     })
     .await
@@ -209,29 +249,23 @@ async fn process_file(
     }
 
     if cancel.load(Ordering::Relaxed) {
-        if prepared.staged {
-            cleanup(&prepared.path).await;
-        }
+        cleanup_prepared(&prepared, None).await;
         return FileOutcome::Cancelled;
     }
 
     progress.phase = Phase::Hashing;
     let _ = progress_tx.send(progress.clone());
 
-    let checksum = match sha1_file_base64(&prepared.path).await {
+    let original_checksum = match sha1_file_base64(&prepared.path).await {
         Ok(checksum) => checksum,
         Err(error) => {
-            if prepared.staged {
-                cleanup(&prepared.path).await;
-            }
+            cleanup_prepared(&prepared, None).await;
             return FileOutcome::Failed(format!("Could not read file: {error}"));
         }
     };
 
     if cancel.load(Ordering::Relaxed) {
-        if prepared.staged {
-            cleanup(&prepared.path).await;
-        }
+        cleanup_prepared(&prepared, None).await;
         return FileOutcome::Cancelled;
     }
 
@@ -240,15 +274,13 @@ async fn process_file(
 
     tracing::debug!(
         file = %file.relative_path,
-        checksum = %checksum,
+        checksum = %original_checksum,
         "checking upload checksum with Immich"
     );
-    let check = immich::check_checksum(session, &checksum, &file.relative_path).await;
+    let check = immich::check_checksum(session, &original_checksum, &file.relative_path).await;
     match check {
         Err(error) => {
-            if prepared.staged {
-                cleanup(&prepared.path).await;
-            }
+            cleanup_prepared(&prepared, None).await;
             if error.unauthorized {
                 return FileOutcome::Fatal(format!("Authentication failed: {}", error.message));
             }
@@ -256,21 +288,15 @@ async fn process_file(
         }
         Ok(CheckResult::Duplicate) => {
             tracing::debug!(file = %file.relative_path, "Immich reports duplicate; skipping upload");
-            if prepared.staged {
-                cleanup(&prepared.path).await;
-            }
+            cleanup_prepared(&prepared, None).await;
             return FileOutcome::Duplicate;
         }
         Ok(CheckResult::Unsupported) => {
-            if prepared.staged {
-                cleanup(&prepared.path).await;
-            }
+            cleanup_prepared(&prepared, None).await;
             return FileOutcome::Failed("Unsupported file format".into());
         }
         Ok(CheckResult::Rejected(reason)) => {
-            if prepared.staged {
-                cleanup(&prepared.path).await;
-            }
+            cleanup_prepared(&prepared, None).await;
             return FileOutcome::Failed(format!("Rejected: {reason}"));
         }
         Ok(CheckResult::Accept) => {
@@ -279,31 +305,160 @@ async fn process_file(
     }
 
     if cancel.load(Ordering::Relaxed) {
-        if prepared.staged {
-            cleanup(&prepared.path).await;
+        cleanup_prepared(&prepared, None).await;
+        return FileOutcome::Cancelled;
+    }
+
+    let dated = prepared.dates_updated;
+    let avi = is_avi_file(file);
+
+    // If this AVI was previously re-encoded and uploaded, verify the converted
+    // MP4 still exists in Immich before doing any encoding again.
+    if avi {
+        if let Some(entry) = ledger.get(&original_checksum).cloned() {
+            let converted_id = format!("{}#hevc", file.relative_path);
+            tracing::debug!(
+                file = %file.relative_path,
+                checksum = %entry.uploaded_checksum,
+                "checking converted MP4 checksum with Immich"
+            );
+            match immich::check_checksum(session, &entry.uploaded_checksum, &converted_id).await {
+                Ok(CheckResult::Duplicate) => {
+                    tracing::debug!(
+                        file = %file.relative_path,
+                        "Immich already has the converted MP4; skipping re-encode and upload"
+                    );
+                    cleanup_prepared(&prepared, None).await;
+                    return FileOutcome::Duplicate;
+                }
+                Ok(CheckResult::Accept) => {
+                    ledger.remove(&original_checksum);
+                }
+                Err(error) => {
+                    cleanup_prepared(&prepared, None).await;
+                    if error.unauthorized {
+                        return FileOutcome::Fatal(format!(
+                            "Authentication failed: {}",
+                            error.message
+                        ));
+                    }
+                    return FileOutcome::Failed(error.message);
+                }
+                Ok(CheckResult::Unsupported) => {
+                    cleanup_prepared(&prepared, None).await;
+                    return FileOutcome::Failed("Unsupported file format".into());
+                }
+                Ok(CheckResult::Rejected(reason)) => {
+                    cleanup_prepared(&prepared, None).await;
+                    return FileOutcome::Failed(format!("Rejected: {reason}"));
+                }
+            }
         }
+    }
+
+    let mut upload_path = prepared.path.clone();
+    let mut upload_filename = file.filename.clone();
+    let mut converted_path: Option<PathBuf> = None;
+    let mut reencoded = false;
+
+    if avi && reencode_videos {
+        if let Err(error) = std::fs::create_dir_all(&staging_dir) {
+            cleanup_prepared(&prepared, None).await;
+            return FileOutcome::Failed(format!(
+                "Could not create re-encode staging directory: {error}"
+            ));
+        }
+        let output = converted_staging_path(&staging_dir, &file.relative_path);
+        progress.phase = Phase::Reencoding;
+        let _ = progress_tx.send(progress.clone());
+
+        let encode_source = prepared.path.clone();
+        let encode_output = output.clone();
+        let encode_recorded = recorded.clone();
+        let encode_result = tokio::task::spawn_blocking(move || {
+            transcode::reencode_to_hevc(&encode_source, &encode_output, &encode_recorded)
+        })
+        .await;
+
+        match encode_result {
+            Ok(Ok(encoder)) => {
+                tracing::debug!(
+                    file = %file.relative_path,
+                    encoder = encoder.label(),
+                    "re-encoded video to H.265 MP4"
+                );
+                upload_path = output.clone();
+                upload_filename = mp4_filename(&file.filename);
+                converted_path = Some(output);
+                reencoded = true;
+            }
+            Ok(Err(error)) => {
+                cleanup_prepared(&prepared, None).await;
+                return FileOutcome::Failed(format!("Could not re-encode video: {error}"));
+            }
+            Err(error) => {
+                cleanup_prepared(&prepared, None).await;
+                return FileOutcome::Failed(format!("Re-encode task failed: {error}"));
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        cleanup_prepared(&prepared, converted_path.as_deref()).await;
         return FileOutcome::Cancelled;
     }
 
     progress.phase = Phase::Uploading;
     let _ = progress_tx.send(progress.clone());
 
-    let dated = prepared.dates_updated;
     let upload = immich::upload_asset(
         session,
-        &prepared.path,
-        &file.filename,
+        &upload_path,
+        &upload_filename,
         &created_at,
         &modified_at,
     )
     .await;
-    if prepared.staged {
-        cleanup(&prepared.path).await;
-    }
+    let converted_checksum = if reencoded {
+        match sha1_file_base64(&upload_path).await {
+            Ok(checksum) => Some(checksum),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    file = %file.relative_path,
+                    "could not checksum converted video for the conversion ledger"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    cleanup_prepared(&prepared, converted_path.as_deref()).await;
 
     match upload {
-        Ok(UploadResult::Created) => FileOutcome::Uploaded { dated },
-        Ok(UploadResult::Duplicate) => FileOutcome::Duplicate,
+        Ok(UploadResult::Created) => {
+            if reencoded {
+                if let Some(checksum) = converted_checksum {
+                    ledger.insert(original_checksum, checksum);
+                    if let Err(error) = ledger.save() {
+                        tracing::warn!(%error, "could not save conversion ledger");
+                    }
+                }
+            }
+            FileOutcome::Uploaded { dated, reencoded }
+        }
+        Ok(UploadResult::Duplicate) => {
+            if reencoded {
+                if let Some(checksum) = converted_checksum {
+                    ledger.insert(original_checksum, checksum);
+                    if let Err(error) = ledger.save() {
+                        tracing::warn!(%error, "could not save conversion ledger");
+                    }
+                }
+            }
+            FileOutcome::Duplicate
+        }
         Err(error) if error.unauthorized => {
             FileOutcome::Fatal(format!("Authentication failed: {}", error.message))
         }
@@ -316,6 +471,7 @@ pub async fn run(
     camera_root: PathBuf,
     update_dates: bool,
     wipe_when_full: bool,
+    reencode_videos: bool,
     cancel: Arc<AtomicBool>,
     progress_tx: UnboundedSender<SyncProgress>,
 ) -> SyncSummary {
@@ -352,6 +508,7 @@ pub async fn run(
     let mut progress = SyncProgress::new(camera.files.len());
     progress.storage = camera.storage;
     let _ = progress_tx.send(progress.clone());
+    let mut ledger = ledger::ConversionLedger::load();
 
     for (index, file) in camera.files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -365,6 +522,7 @@ pub async fn run(
         progress.skipped = summary.skipped;
         progress.failed = summary.failed;
         progress.dated = summary.dated;
+        progress.reencoded = summary.reencoded;
         progress.removed = summary.removed;
         progress.freed_bytes = summary.freed_bytes;
 
@@ -372,6 +530,8 @@ pub async fn run(
             &session,
             file,
             update_dates,
+            reencode_videos,
+            &mut ledger,
             &staging,
             &cancel,
             &progress_tx,
@@ -380,10 +540,13 @@ pub async fn run(
         .await;
 
         let confirmed_in_immich = match outcome {
-            FileOutcome::Uploaded { dated } => {
+            FileOutcome::Uploaded { dated, reencoded } => {
                 summary.uploaded += 1;
                 if dated {
                     summary.dated += 1;
+                }
+                if reencoded {
+                    summary.reencoded += 1;
                 }
                 true
             }
@@ -430,6 +593,7 @@ pub async fn run(
                 progress.skipped = summary.skipped;
                 progress.failed = summary.failed;
                 progress.dated = summary.dated;
+                progress.reencoded = summary.reencoded;
                 progress.removed = summary.removed;
                 progress.freed_bytes = summary.freed_bytes;
                 progress.storage = camera::storage_usage(&camera.root);
@@ -481,6 +645,15 @@ mod tests {
     fn staging_names_are_safe() {
         assert_eq!(staging_name("PHOTO/PICT0000.jpg"), "PHOTO_PICT0000.jpg");
         assert_eq!(staging_name("VIDEO/MOVI0008.avi"), "VIDEO_MOVI0008.avi");
+    }
+
+    #[test]
+    fn converted_video_names_use_mp4_extension() {
+        assert_eq!(mp4_filename("MOVI0008.avi"), "MOVI0008.mp4");
+        assert_eq!(
+            converted_staging_path(Path::new("/tmp/staging"), "VIDEO/MOVI0008.avi"),
+            PathBuf::from("/tmp/staging/VIDEO_MOVI0008.mp4")
+        );
     }
 
     #[test]

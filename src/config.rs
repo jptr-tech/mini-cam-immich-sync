@@ -19,6 +19,7 @@ pub struct Config {
     pub update_dates: bool,
     pub wipe_when_full: bool,
     pub auto_eject: bool,
+    pub reencode_videos: bool,
 }
 
 impl Default for Config {
@@ -28,6 +29,7 @@ impl Default for Config {
             update_dates: true,
             wipe_when_full: true,
             auto_eject: false,
+            reencode_videos: false,
         }
     }
 }
@@ -259,6 +261,7 @@ mod tests {
         assert!(config.update_dates);
         assert!(config.wipe_when_full);
         assert!(!config.auto_eject);
+        assert!(!config.reencode_videos);
     }
 
     #[test]
@@ -268,6 +271,7 @@ mod tests {
         assert!(config.update_dates);
         assert!(config.wipe_when_full);
         assert!(!config.auto_eject);
+        assert!(!config.reencode_videos);
     }
 
     #[test]
@@ -277,11 +281,13 @@ mod tests {
             update_dates: false,
             wipe_when_full: false,
             auto_eject: true,
+            reencode_videos: true,
         };
         let encoded = serde_json::to_string(&config).unwrap();
         let decoded: Config = serde_json::from_str(&encoded).unwrap();
         assert!(!decoded.update_dates);
         assert!(!decoded.wipe_when_full);
         assert!(decoded.auto_eject);
+        assert!(decoded.reencode_videos);
     }
 }

@@ -2,8 +2,10 @@ mod camera;
 mod config;
 mod eject;
 mod immich;
+mod ledger;
 mod media;
 mod sync;
+mod transcode;
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +65,7 @@ pub enum Message {
     ToggleUpdateDates(bool),
     ToggleWipeWhenFull(bool),
     ToggleAutoEject(bool),
+    ToggleReencodeVideos(bool),
     StartSync,
     SyncProgress(SyncProgress),
     CancelSync,
@@ -90,6 +93,7 @@ pub struct App {
     update_dates: bool,
     wipe_when_full: bool,
     auto_eject: bool,
+    reencode_videos: bool,
     sync_state: SyncState,
     eject_state: EjectState,
 }
@@ -205,6 +209,7 @@ impl App {
             update_dates: self.update_dates,
             wipe_when_full: self.wipe_when_full,
             auto_eject: self.auto_eject,
+            reencode_videos: self.reencode_videos,
         });
     }
 
@@ -548,6 +553,15 @@ impl App {
                         )
                         .push(widget::text::caption(
                             "Auto-eject only runs when syncing finishes without errors.",
+                        ))
+                        .push(
+                            widget::checkbox(self.reencode_videos)
+                                .label("Re-encode AVI videos to H.265 MP4")
+                                .on_toggle(Message::ToggleReencodeVideos)
+                                .width(Length::Fill),
+                        )
+                        .push(widget::text::caption(
+                            "QuickSync when available, otherwise libx265. Already-uploaded videos are skipped before re-encoding.",
                         ));
 
                     let has_files = !camera.files.is_empty();
@@ -640,6 +654,9 @@ impl App {
             "Uploaded {} · Skipped {} · Failed {}",
             progress.uploaded, progress.skipped, progress.failed
         );
+        if progress.reencoded > 0 {
+            counts.push_str(&format!(" · Re-encoded {}", progress.reencoded));
+        }
         if progress.removed > 0 {
             counts.push_str(&format!(
                 " · Removed {} ({})",
@@ -732,6 +749,13 @@ impl App {
                     "Recording dates were updated on {} upload{}",
                     summary.dated,
                     if summary.dated == 1 { "" } else { "s" }
+                )));
+            }
+            if summary.reencoded > 0 {
+                content = content.push(widget::text::caption(format!(
+                    "Re-encoded {} video{} to H.265 MP4",
+                    summary.reencoded,
+                    if summary.reencoded == 1 { "" } else { "s" }
                 )));
             }
             if summary.cancelled {
@@ -881,6 +905,7 @@ impl App {
             camera.root.clone(),
             self.update_dates,
             self.wipe_when_full,
+            self.reencode_videos,
             cancel,
         )
     }
@@ -912,6 +937,7 @@ impl PhaseProgress for sync::Phase {
             sync::Phase::Preparing => 0.05,
             sync::Phase::Hashing => 0.1,
             sync::Phase::Checking => 0.25,
+            sync::Phase::Reencoding => 0.4,
             sync::Phase::Uploading => 0.5,
         }
     }
@@ -944,6 +970,7 @@ fn sync_task(
     camera_root: std::path::PathBuf,
     update_dates: bool,
     wipe_when_full: bool,
+    reencode_videos: bool,
     cancel: Arc<AtomicBool>,
 ) -> Task<Message> {
     let stream = cosmic::iced::stream::channel::<Message>(64, async move |mut output| {
@@ -953,6 +980,7 @@ fn sync_task(
             camera_root,
             update_dates,
             wipe_when_full,
+            reencode_videos,
             cancel,
             tx,
         ));
@@ -1052,6 +1080,7 @@ impl Application for App {
             update_dates: saved.update_dates,
             wipe_when_full: saved.wipe_when_full,
             auto_eject: saved.auto_eject,
+            reencode_videos: saved.reencode_videos,
             sync_state: SyncState::Idle,
             eject_state: EjectState::Idle,
         };
@@ -1207,6 +1236,12 @@ impl Application for App {
             Message::ToggleAutoEject(value) => {
                 if !matches!(self.sync_state, SyncState::Running { .. }) {
                     self.auto_eject = value;
+                    self.save_config();
+                }
+            }
+            Message::ToggleReencodeVideos(value) => {
+                if !matches!(self.sync_state, SyncState::Running { .. }) {
+                    self.reencode_videos = value;
                     self.save_config();
                 }
             }
