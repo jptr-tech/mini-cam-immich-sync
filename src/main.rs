@@ -1,3 +1,4 @@
+mod automount;
 mod camera;
 mod config;
 mod eject;
@@ -96,6 +97,7 @@ pub struct App {
     reencode_videos: bool,
     sync_state: SyncState,
     eject_state: EjectState,
+    eject_device_key: Option<String>,
 }
 
 fn auth_model() -> segmented_button::SingleSelectModel {
@@ -930,6 +932,11 @@ impl App {
             return Task::none();
         };
         let root = camera.root.clone();
+        let key = eject::device_name_for_root(&root);
+        if let Some(key) = key.as_ref() {
+            automount::suppress_device(key);
+        }
+        self.eject_device_key = key;
         self.eject_state = EjectState::Ejecting;
         CAMERA_SCANNING_PAUSED.store(true, Ordering::Relaxed);
         eject_task(root)
@@ -1093,6 +1100,7 @@ impl Application for App {
             reencode_videos: saved.reencode_videos,
             sync_state: SyncState::Idle,
             eject_state: EjectState::Idle,
+            eject_device_key: None,
         };
         let title = app.update_title();
         (app, Task::batch(vec![title, load_credentials_task()]))
@@ -1291,8 +1299,12 @@ impl Application for App {
                     Ok(()) => {
                         self.eject_state = EjectState::Done;
                         self.camera = None;
+                        self.eject_device_key = None;
                     }
                     Err(error) => {
+                        if let Some(key) = self.eject_device_key.take() {
+                            automount::unsuppress_device(&key);
+                        }
                         tracing::warn!(%error, "could not eject camera");
                         self.eject_state = EjectState::Failed(error);
                     }

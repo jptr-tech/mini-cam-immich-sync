@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MountEntry {
-    mount_point: PathBuf,
-    source: String,
+pub(crate) struct MountEntry {
+    pub(crate) mount_point: PathBuf,
+    pub(crate) source: String,
 }
 
 fn decode_mount_path(raw: &str) -> PathBuf {
@@ -60,11 +60,22 @@ fn best_mount_for<'a>(root: &Path, entries: &'a [MountEntry]) -> Option<&'a Moun
         .max_by_key(|entry| entry.mount_point.as_os_str().len())
 }
 
+pub(crate) fn current_mount_entries() -> Vec<MountEntry> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|contents| parse_mountinfo(&contents))
+        .unwrap_or_default()
+}
+
 fn mount_for_path(root: &Path) -> Option<MountEntry> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let contents = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let entries = parse_mountinfo(&contents);
+    let entries = current_mount_entries();
     best_mount_for(&root, &entries).cloned()
+}
+
+pub(crate) fn device_name_for_root(root: &Path) -> Option<String> {
+    let mount = mount_for_path(root)?;
+    let name = Path::new(&mount.source).file_name()?.to_str()?;
+    Some(name.to_string())
 }
 
 fn drive_device(block_device: &str) -> Option<PathBuf> {
@@ -92,7 +103,7 @@ fn output_error(output: &Output) -> String {
     format!("command failed with {}", output.status)
 }
 
-fn command_output(program: &str, args: &[&str]) -> std::io::Result<Output> {
+pub(crate) fn command_output(program: &str, args: &[&str]) -> std::io::Result<Output> {
     if Path::new("/.flatpak-info").exists() {
         let mut all = Vec::with_capacity(args.len() + 2);
         all.push("--host");

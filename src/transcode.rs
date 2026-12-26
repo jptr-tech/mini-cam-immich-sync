@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::media::RecordedTime;
 
 static QSV_FAILED: AtomicBool = AtomicBool::new(false);
+static VAAPI_FAILED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoder {
     QuickSync,
+    Vaapi,
     X265,
 }
 
@@ -17,6 +19,7 @@ impl Encoder {
     pub fn label(self) -> &'static str {
         match self {
             Self::QuickSync => "Intel QuickSync (hevc_qsv)",
+            Self::Vaapi => "Intel VAAPI (hevc_vaapi)",
             Self::X265 => "libx265",
         }
     }
@@ -50,6 +53,24 @@ fn ffmpeg_args(source: &Path, output: &Path, encoder: Encoder, created_at: &str)
                     "medium",
                     "-global_quality",
                     "26",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+                .into_iter()
+                .map(OsString::from),
+            );
+        }
+        Encoder::Vaapi => {
+            args.extend(
+                [
+                    "-vaapi_device",
+                    "/dev/dri/renderD128",
+                    "-vf",
+                    "format=nv12,hwupload",
+                    "-c:v",
+                    "hevc_vaapi",
+                    "-qp",
+                    "26",
                 ]
                 .into_iter()
                 .map(OsString::from),
@@ -66,6 +87,8 @@ fn ffmpeg_args(source: &Path, output: &Path, encoder: Encoder, created_at: &str)
                     "26",
                     "-x265-params",
                     "log-level=error",
+                    "-pix_fmt",
+                    "yuv420p",
                 ]
                 .into_iter()
                 .map(OsString::from),
@@ -75,8 +98,6 @@ fn ffmpeg_args(source: &Path, output: &Path, encoder: Encoder, created_at: &str)
 
     args.extend(
         [
-            "-pix_fmt",
-            "yuv420p",
             "-tag:v",
             "hvc1",
             "-c:a",
@@ -146,8 +167,25 @@ pub fn reencode_to_hevc(
             Ok(()) => return Ok(Encoder::QuickSync),
             Err(error) => {
                 QSV_FAILED.store(true, Ordering::Relaxed);
-                tracing::warn!(%error, "QuickSync HEVC encoding unavailable; falling back to libx265");
+                tracing::warn!("QuickSync HEVC unavailable; trying hardware VAAPI fallback");
+                tracing::debug!(%error, "QuickSync HEVC error");
                 errors.push(format!("{}: {error}", Encoder::QuickSync.label()));
+            }
+        }
+    }
+
+    if is_intel_cpu()
+        && !VAAPI_FAILED.load(Ordering::Relaxed)
+        && Path::new("/dev/dri/renderD128").exists()
+    {
+        let args = ffmpeg_args(source, output, Encoder::Vaapi, &created_at);
+        match run_ffmpeg(&program, &args, output) {
+            Ok(()) => return Ok(Encoder::Vaapi),
+            Err(error) => {
+                VAAPI_FAILED.store(true, Ordering::Relaxed);
+                tracing::warn!("VAAPI HEVC unavailable; falling back to libx265");
+                tracing::debug!(%error, "VAAPI HEVC error");
+                errors.push(format!("{}: {error}", Encoder::Vaapi.label()));
             }
         }
     }
@@ -192,6 +230,17 @@ mod tests {
     }
 
     #[test]
+    fn vaapi_args_request_hevc_mp4() {
+        let args = args_strings(Encoder::Vaapi);
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "hevc_vaapi"]));
+        assert!(args.windows(2).any(|pair| pair == ["-tag:v", "hvc1"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "aac"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-vaapi_device", "/dev/dri/renderD128"]));
+    }
+
+    #[test]
     fn software_args_use_libx265() {
         let args = args_strings(Encoder::X265);
         assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx265"]));
@@ -210,7 +259,7 @@ mod tests {
         let fake = root.join("ffmpeg");
         std::fs::write(
             &fake,
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"hevc_qsv\" ]; then\n    echo qsv-unavailable >&2\n    exit 1\n  fi\ndone\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'fake-mp4' > \"$out\"\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"hevc_qsv\" ] || [ \"$arg\" = \"hevc_vaapi\" ]; then\n    echo hw-unavailable >&2\n    exit 1\n  fi\ndone\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'fake-mp4' > \"$out\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -231,8 +231,13 @@ fn looks_like_camera(root: &Path) -> bool {
     root.join("PHOTO").is_dir() || root.join("VIDEO").is_dir()
 }
 
-/// Detects the connected mini camera, if one is mounted.
+/// Detects the connected mini camera, automatically mounting removable
+/// devices that look like camera cards.
 pub fn scan_connected() -> Option<CameraInfo> {
+    if std::env::var_os("MINICAM_PATH").is_none() {
+        crate::automount::ensure_mounted_camera();
+    }
+
     let mut best: Option<CameraInfo> = None;
     for root in search_roots() {
         if !looks_like_camera(&root) {
