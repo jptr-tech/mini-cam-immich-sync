@@ -175,7 +175,7 @@ fn is_video(ext: &str) -> bool {
 }
 
 fn is_audio(ext: &str) -> bool {
-    matches!(ext, "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus")
+    matches!(ext, "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus")
 }
 
 fn accepted_extension(kind: MediaKind, ext: &str) -> bool {
@@ -402,6 +402,28 @@ mod tests {
             .collect();
         assert!(relative.contains(&"PHOTO/PICT0000.jpg"));
         assert!(relative.contains(&"VIDEO/MOVI0001.avi"));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skips_wav_audio_files() {
+        let root = temp_dir("wav");
+        std::fs::create_dir_all(root.join("PHOTO")).unwrap();
+        std::fs::create_dir_all(root.join("AUDIO")).unwrap();
+        std::fs::write(root.join("PHOTO/PICT0001.jpg"), b"photo").unwrap();
+        std::fs::write(root.join("AUDIO/REC0001.wav"), b"wave").unwrap();
+        std::fs::write(root.join("AUDIO/REC0002.WAV"), b"wave").unwrap();
+        std::fs::write(root.join("AUDIO/REC0003.mp3"), b"mp3").unwrap();
+
+        let info = scan_root(&root).unwrap();
+        assert_eq!(info.photo_count, 1);
+        assert_eq!(info.audio_count, 1);
+        assert_eq!(info.files.len(), 2);
+        assert!(info
+            .files
+            .iter()
+            .all(|file| !file.filename.to_ascii_lowercase().ends_with(".wav")));
 
         std::fs::remove_dir_all(root).unwrap();
     }
